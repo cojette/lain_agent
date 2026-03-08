@@ -40,9 +40,16 @@ graph TD
 
     %% ── Ingestion ──
     subgraph Ingestion ["Data Ingestion — collector.py"]
-        SlackCol["SlackCollector"]
+        SlackCol["SlackCollector<br/>Read channels · Detect topics"]
         WebCol["WebCollector"]
         AnalyticsCol["AnalyticsCollector<br/>(Planned)"]
+    end
+
+    %% ── Slack Integration (Bidirectional) ──
+    subgraph SlackInteg ["Slack Integration (Bidirectional)"]
+        SlackRead["Read<br/>Monitor channels · Parse threads"]
+        SlackReact["React<br/>Reply with insights · Share posts"]
+        SlackBot["SlackBot<br/>Event listener · Auto-responder"]
     end
     Slack([Slack API])
     Web([Web / RSS])
@@ -80,15 +87,17 @@ graph TD
         S1 --> S2 --> S3 --> S4
     end
 
-    %% ── LLM ──
-    subgraph LLM ["LLM — llm.py"]
+    %% ── LLM (Pluggable) ──
+    subgraph LLM ["LLM — llm.py (Pluggable)"]
         GeminiAPI["Gemini API<br/>(gemini-2.0-flash)"]
+        AltLLM["Swappable:<br/>OpenAI · Claude · etc."]
         Prompts["Prompt Templates<br/>blog · tutorial · case_study"]
     end
 
-    %% ── Publisher ──
-    subgraph Publisher ["Publisher — notion_publisher.py"]
+    %% ── Publisher (Pluggable) ──
+    subgraph Publisher ["Publisher — notion_publisher.py (Pluggable)"]
         NP["NotionPublisher<br/>Markdown → Notion Blocks"]
+        AltPub["Swappable:<br/>WordPress · Medium · etc."]
     end
     Notion[("Notion DB")]
 
@@ -116,13 +125,21 @@ graph TD
     CMD_SYNC -->|trigger| SlackCol
     CMD_SYNC -->|trigger| WebCol
     CMD_SYNC -.->|"trigger (planned)"| AnalyticsCol
-    Slack -->|raw msgs| SlackCol
+    Slack -->|raw msgs| SlackRead
+    SlackRead -->|parsed topics| SlackCol
     Web -->|raw html| WebCol
     Analytics -.->|"metrics data"| AnalyticsCol
     SlackCol -->|store| MemDB
     WebCol -->|store| MemDB
     AnalyticsCol -.->|store| MemDB
     MemDB <-->|read / write| JSON
+
+    %% Slack reactive flow
+    SlackBot -->|"listen events"| Slack
+    SlackBot -->|"detect questions<br/>or content triggers"| LLM
+    LLM -->|"generated reply"| SlackReact
+    SlackReact -->|"post reply / share link"| Slack
+    NP -->|"new post notification"| SlackReact
 
     %% feedback flow
     CMD_FB -->|add_feedback| MemDB
@@ -165,14 +182,21 @@ graph TD
     classDef ext fill:#ffd6a5,stroke:#333
     classDef planned fill:#ffa5a5,stroke:#333,stroke-dasharray:5
     classDef sched fill:#a5d8ff,stroke:#333
+    classDef pluggable fill:#ffe5cc,stroke:#333,stroke-dasharray:3
+    classDef slackint fill:#c3e8ff,stroke:#333
     class CMD_WRITE,CMD_LIST,CMD_SYNC,CMD_AUTO,CMD_FB,CMD_EXP cmd
     class JSON,Notion data
     class Slack,Web,GeminiAPI ext
+    class AltLLM,AltPub pluggable
+    class SlackRead,SlackReact,SlackBot slackint
     class Analytics,RCAPI,TwitterAPI,GitHubAPI,DiscordAPI,AnalyticsCol,EX_DESIGN,EX_EXECUTE,EX_MEASURE,EX_LEARN planned
     class GHA,ServerCron sched
 ```
 
 > **Legend**: Solid lines = implemented | Dashed lines = planned for upcoming phases
+
+> [!IMPORTANT]
+> **Pluggable Design**: The LLM provider (currently Gemini) and the publishing platform (currently Notion) are designed as **swappable modules**. They can be replaced with alternatives (e.g., OpenAI GPT-4o, Claude, WordPress, Medium) without modifying the core pipeline. This ensures Lain is not locked into any single vendor and can adapt to RevenueCat's evolving tech stack.
 
 ---
 
@@ -183,9 +207,9 @@ graph TD
 | Module | File | Capability |
 |--------|------|------------|
 | **CLI Interface** | `main.py` | `write`, `list`, `sync`, `auto-write`, `feedback` commands |
-| **LLM Engine** | `lain/llm.py` | Gemini 2.0 Flash API integration, 4-stage content generation |
+| **LLM Engine** | `lain/llm.py` | Gemini 2.0 Flash API integration, 4-stage content generation *(pluggable — swappable to OpenAI, Claude, etc.)* |
 | **Content Pipeline** | `lain/content_pipeline.py` | Outline → Draft → Polish → SEO, end-to-end orchestration |
-| **Notion Publisher** | `lain/notion_publisher.py` | Markdown → Notion Blocks, page creation, listing |
+| **Notion Publisher** | `lain/notion_publisher.py` | Markdown → Notion Blocks, page creation, listing *(pluggable — swappable to WordPress, Medium, etc.)* |
 | **Memory System** | `lain/memory.py` | Knowledge base, feedback storage, retrieval |
 | **Data Collectors** | `lain/collector.py` | Slack & Web collectors (mock scaffolding) |
 | **Supervisor Profile** | `supervisor_profile.json` | Brand voice, expertise, writing guidelines injected into prompts |
@@ -196,6 +220,7 @@ graph TD
 | Capability | Target Phase |
 |------------|-------------|
 | Growth Experiment Engine | Phase 2 (Month 2) |
+| Slack Bidirectional Integration (Read + React) | Phase 1–2 |
 | Analytics API Integration (RevenueCat, Mixpanel) | Phase 2 |
 | Social Media Distribution (X/Twitter, Discord) | Phase 2–3 |
 | GitHub Community Engagement | Phase 3 |
@@ -295,19 +320,92 @@ Experiment results are stored in `knowledge_base.json` and automatically inform 
 
 ---
 
-## Capability 3: Public API Interactions
+## Capability 3: Slack Integration — Reading & Reacting to Internal Conversations
+
+Slack is not just a data source for Lain — it is a **bidirectional communication channel** where Lain actively participates in the company's internal discourse.
+
+### Why Slack Integration Is Critical
+
+In a company like RevenueCat, Slack is where:
+- Engineers discuss new SDK features and breaking changes
+- Product managers share customer feedback and feature requests
+- Support teams escalate recurring user issues
+- Marketing discusses upcoming campaigns and messaging
+
+Lain needs to **read, understand, and react** to these conversations to produce relevant, timely content and support cross-team collaboration.
+
+### Slack Integration Architecture
+
+```mermaid
+sequenceDiagram
+    participant Slack as Slack Workspace
+    participant Bot as Lain SlackBot
+    participant LLM as Gemini API
+    participant KB as Knowledge Base
+    participant Notion as Notion DB
+
+    Note over Slack,Bot: Mode 1: Passive Monitoring (Always-On)
+    Slack->>Bot: New message in #engineering
+    Bot->>Bot: Classify relevance (keyword + LLM)
+    Bot->>KB: Store as knowledge snippet
+    Bot-->>Bot: Flag if high-priority topic detected
+
+    Note over Slack,Bot: Mode 2: Active Reaction
+    Slack->>Bot: @lain "Can you write about our new SDK v5 features?"
+    Bot->>LLM: Generate content plan
+    LLM-->>Bot: Proposed outline
+    Bot->>Slack: "Here's my proposed outline: ... Shall I proceed?"
+    Slack->>Bot: "Yes, go ahead"
+    Bot->>LLM: Full content pipeline
+    LLM-->>Bot: Finished blog post
+    Bot->>Notion: Publish
+    Bot->>Slack: "✅ Published! Here's the link: ..."
+
+    Note over Slack,Bot: Mode 3: Proactive Sharing
+    Bot->>Slack: "📢 New post published: 'SDK v5 Migration Guide'"
+    Bot->>Slack: "💡 Trending in #support: Payment webhook failures — should I draft a troubleshooting guide?"
+```
+
+### Slack Capabilities
+
+| Mode | Capability | Example |
+|------|-----------|--------|
+| **Passive Read** | Monitor designated channels for trending topics, technical discussions, and customer pain points | Detects repeated questions about webhook failures in #support → flags as potential blog topic |
+| **Active React** | Respond to @mentions with content proposals, quick answers, or status updates | `@lain write about our new pricing tier` → generates full blog post |
+| **Proactive Share** | Announce newly published content to relevant channels | Posts link to #marketing when a new blog is published |
+| **Cross-Team Bridge** | Surface insights from engineering channels for marketing content | Detects new SDK release discussion in #engineering → proposes tutorial |
+| **Feedback Collection** | Accept feedback directly in Slack instead of CLI | `@lain feedback: use shorter paragraphs` → stores in feedback loop |
+
+### Channels Lain Monitors
+
+| Channel | Purpose | Lain's Action |
+|---------|---------|---------------|
+| `#engineering` | SDK updates, architecture decisions, technical deep-dives | Source technical content topics |
+| `#product` | Feature launches, roadmap discussions, customer feedback | Identify content opportunities tied to product updates |
+| `#support` | Customer issues, FAQs, pain points | Detect recurring issues → generate troubleshooting guides |
+| `#marketing` | Campaign planning, content calendar, brand messaging | Coordinate content publishing and distribution |
+| `#general` | Company-wide announcements, culture, team updates | Stay context-aware for tone and messaging alignment |
+
+---
+
+## Capability 4: Public API Interactions
+
+> [!NOTE]
+> The LLM and publishing platform integrations listed below are **not hard dependencies**. The architecture is designed so that any LLM provider or publishing platform can be swapped in with minimal code changes. Only the adapter layer (`llm.py` or `notion_publisher.py`) needs to be replaced — the core pipeline logic remains unchanged.
 
 ### Current API Integrations
 
-| API | Status | Purpose |
-|-----|--------|---------|
-| **Google Gemini API** | ✅ Live | Content generation (gemini-2.0-flash) |
-| **Notion API** | ✅ Live | Content publishing & management |
+| API | Status | Swappable? | Purpose |
+|-----|--------|-----------|--------|
+| **Google Gemini API** | ✅ Live | ✅ Yes (OpenAI, Claude, Mistral, etc.) | Content generation (gemini-2.0-flash) |
+| **Notion API** | ✅ Live | ✅ Yes (WordPress, Medium, Ghost, etc.) | Content publishing & management |
+| **Slack API** | 🔧 Scaffolded | — | Read channels + reactive bot (bidirectional) |
 
 ### Planned API Integrations
 
 | API | Integration Plan | Value |
 |-----|-----------------|-------|
+| **Slack API (Full)** | Bidirectional: read internal channels, respond to @mentions, proactively share published content | Real-time organizational awareness and cross-team collaboration |
 | **RevenueCat API** | Fetch subscription analytics, churn data, and revenue metrics to inform content topics | Data-driven content about real product metrics |
 | **X (Twitter) API** | Auto-post article summaries and thread breakdowns upon Notion publication | Content distribution at scale |
 | **GitHub API** | Monitor relevant repos for issues, discussions, and releases; auto-generate content about emerging tools | Community engagement and trend detection |
@@ -320,19 +418,23 @@ Experiment results are stored in `knowledge_base.json` and automatically inform 
 sequenceDiagram
     participant GHA as GitHub Actions
     participant Lain as Lain Agent
+    participant Slack as Slack API
     participant RC as RevenueCat API
-    participant Gemini as Gemini API
-    participant Notion as Notion API
+    participant LLM as LLM Provider (Pluggable)
+    participant Pub as Publisher (Pluggable)
     participant Twitter as X (Twitter) API
 
     GHA->>Lain: Trigger scheduled run (cron)
+    Lain->>Slack: Read recent channel messages
+    Slack-->>Lain: Internal discussions & trending topics
     Lain->>RC: GET /subscribers/analytics
     RC-->>Lain: Subscription data & trends
     Lain->>Lain: Identify compelling data story
-    Lain->>Gemini: Generate content (4-stage pipeline)
-    Gemini-->>Lain: Polished blog post + SEO
-    Lain->>Notion: Publish to database
-    Notion-->>Lain: Page URL
+    Lain->>LLM: Generate content (4-stage pipeline)
+    LLM-->>Lain: Polished blog post + SEO
+    Lain->>Pub: Publish to database
+    Pub-->>Lain: Page URL
+    Lain->>Slack: Share published link to #marketing
     Lain->>Twitter: Post summary thread with link
     Twitter-->>Lain: Tweet ID (for tracking)
     Lain->>Lain: Store results in knowledge base
@@ -572,15 +674,16 @@ The Supervisor's deep expertise in AI, Data Science, and growth strategy — com
 
 ## Technology Stack
 
-| Layer | Technology | Purpose |
-|-------|-----------|---------|
-| Language | Python 3.11+ | Core runtime |
-| LLM | Google Gemini API (gemini-2.0-flash) | Content generation, analysis |
-| Publishing | Notion API | Primary content platform |
-| CLI | Click + Rich | Terminal interface and formatting |
-| Scheduling | GitHub Actions (cron) | Automated operation |
-| Data Storage | JSON (knowledge_base.json) | Knowledge, feedback, experiments |
-| Config | python-dotenv + JSON profiles | API keys, supervisor profile |
+| Layer | Technology | Swappable? | Purpose |
+|-------|-----------|-----------|--------|
+| Language | Python 3.11+ | — | Core runtime |
+| LLM | Google Gemini API (gemini-3.1-pro-preview, subject to change) | ✅ OpenAI, Claude, Mistral | Content generation, analysis |
+| Publishing | Notion API (subject to change) | ✅ WordPress, Medium, Ghost | Primary content platform |
+| Internal Comms | Slack API | — (core integration) | Bidirectional: read channels + react |
+| CLI | Click + Rich | — | Terminal interface and formatting |
+| Scheduling | GitHub Actions (cron) | ✅ Cloud Run, Lambda | Automated operation |
+| Data Storage | JSON (knowledge_base.json) | ✅ SQLite, PostgreSQL | Knowledge, feedback, experiments |
+| Config | python-dotenv + JSON profiles | — | API keys, supervisor profile |
 
 ---
 
@@ -588,10 +691,11 @@ The Supervisor's deep expertise in AI, Data Science, and growth strategy — com
 
 Lain is not a prototype — it is a **working, deployed AI agent** with a clear path from supervised operation to full autonomy. Its architecture is designed for:
 
-1. **Autonomous Content Production**: 4-stage AI pipeline producing SEO-optimized technical content, published directly to Notion
+1. **Autonomous Content Production**: 4-stage AI pipeline producing SEO-optimized technical content, published directly to Notion (or any pluggable platform)
 2. **Growth Experimentation**: Systematic A/B testing engine that learns from results and iterates on strategy
-3. **Public API Interaction**: Live integrations with Gemini and Notion APIs, with planned expansion to RevenueCat, X/Twitter, GitHub, and Discord
+3. **Slack-Native Collaboration**: Bidirectional Slack integration that reads internal conversations, detects content opportunities, and reacts with insights — making Lain a true team participant
+4. **Public API Interaction**: Live integrations with Gemini and Notion APIs (both swappable), with planned expansion to RevenueCat, X/Twitter, GitHub, and Discord
 
-The phased autonomy model — guided by a Supervisor with 18+ years of data and AI expertise — ensures that Lain's outputs meet professional standards from day one while building toward fully independent operation within 4 months.
+The phased autonomy model — guided by a Supervisor with data and AI expertise — ensures that Lain's outputs meet professional standards from day one while building toward fully independent operation within 6 months.
 
 > *"The best AI agents are not the ones that replace humans — they are the ones that learn from the best humans and eventually operate at their level."*
